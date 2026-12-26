@@ -1,0 +1,96 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index dd0685d..30ab25f 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1929,6 +1929,10 @@ llama_context * common_init_result::context() {
+     return pimpl->context.get();
+ }
+ 
++void common_init_result::share_threadpools(llama_context * ctx) const {
++    pimpl->threadpools.share(ctx);
++}
++
+ common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
+     if (seq_id < 0 || seq_id >= (int) pimpl->samplers.size()) {
+         return nullptr;
+@@ -2373,9 +2377,18 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
+         return;
+     }
+ 
++    n_threads       = tpp.n_threads;
++    n_threads_batch = tpp_batch.n_threads;
++
+     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
+ }
+ 
++void common_threadpools::share(llama_context * ctx) const {
++    if (threadpool && n_threads == llama_n_threads(ctx) && n_threads_batch == llama_n_threads_batch(ctx)) {
++        llama_attach_threadpool(ctx, threadpool, threadpool_batch);
++    }
++}
++
+ //
+ // Vocab utils
+ //
+diff --git a/common/common.h b/common/common.h
+index 92a4d1f..ac4ae30 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1067,6 +1067,9 @@ struct common_init_result {
+     llama_model * model();
+     llama_context * context();
+ 
++    // run another context (e.g. of the draft model) in the threadpools of this one
++    void share_threadpools(llama_context * ctx) const;
++
+     common_sampler * sampler(llama_seq_id seq_id);
+     void reset_samplers();
+ 
+@@ -1117,10 +1120,16 @@ struct common_threadpools {
+ 
+     void init(llama_context * ctx, const common_params & params);
+ 
++    // use the threadpools for another context too, if it runs with the same numbers of threads
++    void share(llama_context * ctx) const;
++
+ private:
+     ggml_threadpool * threadpool       = nullptr;
+     ggml_threadpool * threadpool_batch = nullptr;
+ 
++    int32_t n_threads       = 0;
++    int32_t n_threads_batch = 0;
++
+     decltype(ggml_threadpool_free) * free_fn = nullptr;
+ };
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 46b129d..eb1d83e 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3530,6 +3530,12 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
+     if (ggml_thread_cpumask_is_valid(state->cpumask)) {
+         ggml_thread_apply_affinity(state->cpumask);
+     }
++#if defined(_AIX)
++    else {
++        // a new thread is bound to the CPU of the thread that created it
++        bindprocessor(BINDTHREAD, thread_self(), PROCESSOR_CLASS_ANY);
++    }
++#endif
+ 
+     while (true) {
+         // Check if we need to sleep
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 0be126f..b21ee22 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1495,6 +1495,9 @@ private:
+                     return false;
+                 }
+ 
++                // otherwise each graph of the draft creates its threads again
++                llama_init->share_threadpools(ctx_dft);
++
+                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
+                 params_base.speculative.draft.ctx_dft = ctx_dft;
+             }

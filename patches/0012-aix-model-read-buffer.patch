@@ -1,0 +1,15 @@
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 5f158b6..666aa8f 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -442,6 +442,10 @@ struct llama_file::impl {
+         if (fp == NULL) {
+             throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
+         }
++#ifdef _AIX
++        // fread goes through the stdio buffer here, the default of 4 KB makes loading very slow
++        setvbuf(fp, NULL, _IOFBF, 4*1024*1024);
++#endif
+         seek(0, SEEK_END);
+         size = tell();
+         seek(0, SEEK_SET);

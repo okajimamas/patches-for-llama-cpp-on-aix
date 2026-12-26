@@ -1,0 +1,207 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 22f0103..e123d4a 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -446,6 +446,16 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
+             return NULL;
+         }
+         ggml_backend_buffer_set_usage(buf->chunks[n], usage);
++#if defined(_AIX)
++        // touch the pages of the compute buffers here, in order: when the threads of the first graph touch them,
++        // many of them fault on the same page at the same time, which takes far longer
++        if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE && ggml_backend_buffer_is_host(buf->chunks[n])) {
++            volatile char * base = (volatile char *) ggml_backend_buffer_get_base(buf->chunks[n]);
++            for (size_t i = 0; i < chunk_size; i += 4096) {
++                base[i] = 0;
++            }
++        }
++#endif
+     }
+     return buf;
+ }
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 5f9c4b5..2bc6f3a 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11,6 +11,9 @@
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
++#ifdef GGML_FILE_ROWS
++#include <unistd.h>
++#endif
+ 
+ // ggml_compute_forward_dup
+ 
+@@ -5456,6 +5459,17 @@ static void ggml_compute_forward_get_rows_q(
+     const int ir0 = dr*ith;
+     const int ir1 = MIN(ir0 + dr, nr);
+ 
++#ifdef GGML_FILE_ROWS
++    // empty if the rows are not in a mapped file
++    std::vector<char> file_buf;
++    if (ir0 < ir1) {
++        size_t offset = 0;
++        if (ggml_file_rows_find(src0->data, 1, &offset) >= 0) {
++            file_buf.resize(ggml_row_size(type, nc));
++        }
++    }
++#endif
++
+     for (int64_t i = ir0; i < ir1; ++i) {
+         const int64_t i12 = i/(ne11*ne10);
+         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+@@ -5464,9 +5478,17 @@ static void ggml_compute_forward_get_rows_q(
+ 
+         GGML_ASSERT(i01 >= 0 && i01 < ne01);
+ 
+-        dequantize_row_q(
+-                (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
+-                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
++        const void * row = (const char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03;
++
++#ifdef GGML_FILE_ROWS
++        size_t offset = 0;
++        const int fd = file_buf.empty() ? -1 : ggml_file_rows_find(row, file_buf.size(), &offset);
++        if (fd >= 0 && pread(fd, file_buf.data(), file_buf.size(), offset) == (ssize_t) file_buf.size()) {
++            row = file_buf.data();
++        }
++#endif
++
++        dequantize_row_q(row, (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3), nc);
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
+index 9a04f64..ab4e368 100644
+--- a/ggml/src/ggml-impl.h
++++ b/ggml/src/ggml-impl.h
+@@ -415,6 +415,20 @@ GGML_API bool ggml_op_can_inplace(enum ggml_op op);
+ GGML_API void * ggml_aligned_malloc(size_t size);
+ GGML_API void ggml_aligned_free(void * ptr, size_t size);
+ 
++// rows of a file mapped for lazy reads are read with pread instead of through the mapping
++// on AIX every first access to a 4 KB page of a mapping is a page fault, and the faults of all threads are served one by one
++#if defined(_AIX) && !defined(GGML_FILE_ROWS)
++#define GGML_FILE_ROWS
++#endif
++
++#ifdef GGML_FILE_ROWS
++// the mapping [addr, addr + size) of fd at offset 0, fd is duplicated
++GGML_API void ggml_file_rows_add   (const void * addr, size_t size, int fd);
++GGML_API void ggml_file_rows_remove(const void * addr);
++// returns the file descriptor and the offset of ptr, or -1 if it is not in such a mapping
++GGML_API int  ggml_file_rows_find  (const void * ptr, size_t size, size_t * offset);
++#endif
++
+ // FP16 <-> FP32
+ // ref: https://github.com/Maratyszcza/FP16
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 7f92e33..d95fee7 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -342,6 +342,58 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
+ #endif
+ #endif
+ 
++#ifdef GGML_FILE_ROWS
++#include <unistd.h>
++
++#define GGML_FILE_ROWS_MAX 64
++
++// slots are set when a model is loaded and cleared when it is freed, no graph uses the model at these times
++static struct {
++    const char * addr;
++    size_t       size;
++    int          fd;
++} ggml_file_rows[GGML_FILE_ROWS_MAX];
++
++void ggml_file_rows_add(const void * addr, size_t size, int fd) {
++    ggml_critical_section_start();
++    for (int i = 0; i < GGML_FILE_ROWS_MAX; i++) {
++        if (ggml_file_rows[i].size == 0) {
++            const int fd_dup = dup(fd);
++            if (fd_dup >= 0) {
++                ggml_file_rows[i].addr = (const char *) addr;
++                ggml_file_rows[i].fd   = fd_dup;
++                ggml_file_rows[i].size = size;
++            }
++            break;
++        }
++    }
++    ggml_critical_section_end();
++}
++
++void ggml_file_rows_remove(const void * addr) {
++    ggml_critical_section_start();
++    for (int i = 0; i < GGML_FILE_ROWS_MAX; i++) {
++        if (ggml_file_rows[i].size != 0 && ggml_file_rows[i].addr == (const char *) addr) {
++            ggml_file_rows[i].size = 0;
++            close(ggml_file_rows[i].fd);
++        }
++    }
++    ggml_critical_section_end();
++}
++
++int ggml_file_rows_find(const void * ptr, size_t size, size_t * offset) {
++    const uintptr_t p = (uintptr_t) ptr;
++    for (int i = 0; i < GGML_FILE_ROWS_MAX; i++) {
++        const uintptr_t a = (uintptr_t) ggml_file_rows[i].addr;
++        if (ggml_file_rows[i].size != 0 && p >= a && p - a < ggml_file_rows[i].size && size <= ggml_file_rows[i].size - (p - a)) {
++            *offset = p - a;
++            return ggml_file_rows[i].fd;
++        }
++    }
++    return -1;
++}
++#endif
++
+ void * ggml_aligned_malloc(size_t size) {
+ #if defined(__s390x__)
+     const int alignment = 256;
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 666aa8f..5588fe3 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -10,6 +10,17 @@
+ #include <cerrno>
+ #include <algorithm>
+ 
++#if defined(_AIX) && !defined(GGML_FILE_ROWS)
++#define GGML_FILE_ROWS
++#endif
++#ifdef GGML_FILE_ROWS
++// see ggml-impl.h
++extern "C" {
++GGML_API void ggml_file_rows_add   (const void * addr, size_t size, int fd);
++GGML_API void ggml_file_rows_remove(const void * addr);
++}
++#endif
++
+ #ifdef __has_include
+     #if __has_include(<unistd.h>)
+         #include <unistd.h>
+@@ -758,6 +769,12 @@ struct llama_mmap::impl {
+         }
+ 
+         mapped_fragments.emplace_back(0, file->size());
++
++#ifdef GGML_FILE_ROWS
++        if (!lazy_ranges.empty()) {
++            ggml_file_rows_add(addr, file->size(), fd);
++        }
++#endif
+     }
+ 
+     static void align_range(size_t * first, size_t * last, size_t page_size) {
+@@ -809,6 +826,9 @@ struct llama_mmap::impl {
+     }
+ 
+     ~impl() {
++#ifdef GGML_FILE_ROWS
++        ggml_file_rows_remove(addr);
++#endif
+         for (const auto & frag : mapped_fragments) {
+             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
+                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));

@@ -1,0 +1,13 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index aa1a3c5..099935d 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3421,7 +3421,7 @@ static bool ggml_cpu_op_single_thread(const struct ggml_tensor * node, int n_thr
+             return false;
+     }
+ 
+-    const int64_t max_elements = MIN(1024*(int64_t) n_threads, 16384);
++    const int64_t max_elements = MIN(1024*(int64_t) n_threads, 2048);
+     if (n_threads == 1 || ggml_nelements(node) > max_elements) {
+         return false;
+     }
