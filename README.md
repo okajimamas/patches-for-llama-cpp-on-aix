@@ -40,6 +40,7 @@ Please review the code before you rely on it.
 You need Clang 22 and libc++ 22 for AIX, CMake, Ninja, Git and Python 3. None of these is included here. The build also links one small object file from [compat/](compat/README.md).
 
 ```sh
+. /path/to/patches-for-llama-cpp-on-aix/scripts/env.sh
 git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
 git checkout b3c478156041f545dc4f36a036e1a283ccac62b2
@@ -50,6 +51,8 @@ export LIBCXX=/path/to/libcxx-22 MALLOC0_OBJ=$PWD/malloc0.o
 /path/to/patches-for-llama-cpp-on-aix/scripts/configure.sh . build
 ninja -C build llama-cli llama-server llama-bench
 ```
+
+Run all of this in one shell. `env.sh` sets `PATH` and `OBJECT_MODE=64`. Without `OBJECT_MODE=64`, the static libraries come out empty and the link fails. If that happened, delete the `build` directory and start again.
 
 ## Models
 
