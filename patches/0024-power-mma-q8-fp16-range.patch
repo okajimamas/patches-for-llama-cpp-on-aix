@@ -1,0 +1,143 @@
+diff --git a/ggml/src/ggml-cpu/llamafile/sgemm.cpp b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+index d481c48..f3252f3 100644
+--- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -3105,9 +3105,14 @@ class tinyBLAS_Q0_PPC {
+                 for (int64_t j = 0; j < cols_padded; j++) {
+                     b[j] = j < cols_cur ? rows[jj + j] + kk : zeros;
+                 }
++                const float down = fp16_down(b, cols_cur, k_cur);
+                 pack_q8_rows<8>(a, m_padded, k_cur, (uint8_t *) buf->A_pack);
+-                pack_q8_rows<8>(b, cols_padded, k_cur, (uint8_t *) buf->B_pack);
+-                tb.KERNEL_Q0(0, 0, m_padded, cols_padded, k_cur, kk, buf->A_pack, buf->B_pack);
++                pack_q8_rows<8>(b, cols_padded, k_cur, (uint8_t *) buf->B_pack, down);
++                if (down == 1.0f) {
++                    tb.KERNEL_Q0(0, 0, m_padded, cols_padded, k_cur, kk, buf->A_pack, buf->B_pack);
++                } else {
++                    tb.kernel_buffered(0, 0, m_padded, m_padded, cols_padded, k_cur, kk, buf->A_pack, buf->B_pack, 1.0f / down);
++                }
+             }
+             for (int64_t j = 0; j < cols_cur; j++) {
+                 memcpy(cols[jj + j], buf->C + j * MMID_ROWS, m * sizeof(float));
+@@ -3281,20 +3286,35 @@ class tinyBLAS_Q0_PPC {
+         }
+     }
+ 
++    // KERNEL_Q0 works on the products of the Q8_0 values and the scale of their block as FP16, which end at 65504.
++    // Returns the factor for the scales of a panel that keeps large activations below that: 1 if all the scales are
++    // below 512 (0x6000 as FP16), else 1/128, which is enough for every finite scale. The kernel's result has to be
++    // divided by it.
++    static inline float fp16_down(const block_q8_0 * const * b, int64_t rows, int64_t blocks) {
++        unsigned max = 0;
++        for (int64_t i = 0; i < rows; i++) {
++            for (int64_t blk = 0; blk < blocks; blk++) {
++                max = MAX(max, (unsigned) b[i][blk].d & 0x7fff);
++            }
++        }
++        return max < 0x6000 ? 1.0f : 1.0f / 128;
++    }
++
+     template <int chunk_size>
+-    static inline void pack_q8_block(const block_q8_0 * a, int64_t lda, int rows, int blocks, unsigned char * vec) {
++    static inline void pack_q8_block(const block_q8_0 * a, int64_t lda, int rows, int blocks, unsigned char * vec, float down = 1.0f) {
+         for (int i = 0; i < rows; i += chunk_size) {
+             const block_q8_0 * rows_base[chunk_size];
+             for (int r = 0; r < chunk_size; r++) {
+                 rows_base[r] = a + (i + r) * lda;
+             }
+-            pack_q8_rows<chunk_size>(rows_base, chunk_size, blocks, vec + (size_t) i * blocks * 64);
++            pack_q8_rows<chunk_size>(rows_base, chunk_size, blocks, vec + (size_t) i * blocks * 64, down);
+         }
+     }
+ 
+     // the rows can be anywhere in memory; rows is a multiple of chunk_size
+     template <int chunk_size>
+-    static inline void pack_q8_rows(const block_q8_0 * const * a, int rows, int blocks, unsigned char * vec) {
++    static inline void pack_q8_rows(const block_q8_0 * const * a, int rows, int blocks, unsigned char * vec, float down = 1.0f) {
++        const vector float v_down = vec_splats(down);
+         unsigned char * vecOffset = vec;
+         const vec_t swiz1 = {0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23};
+         const vec_t swiz2 = {8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31};
+@@ -3307,7 +3327,7 @@ class tinyBLAS_Q0_PPC {
+                 vector unsigned short hp_res[chunk_size][4];
+                 for (int r = 0; r < chunk_size; r++) {
+                     const block_q8_0 * b = rows_base[r] + blk;
+-                    vector float v_scale = vec_extract_fp32_from_shorth(vec_splats(b->d));
++                    vector float v_scale = vec_mul(vec_extract_fp32_from_shorth(vec_splats(b->d)), v_down);
+                     vector signed char c[2];
+                     __vector_pair pair = __builtin_vsx_lxvp(0L, (const __vector_pair *)b->qs);
+                     __builtin_vsx_disassemble_pair(c, & pair);
+@@ -3352,11 +3372,11 @@ class tinyBLAS_Q0_PPC {
+         }
+     }
+ 
+-    void packNormal_q8_fp16(const block_q8_0 * a, int64_t lda, int rows, int blocks, unsigned char * vec) {
++    void packNormal_q8_fp16(const block_q8_0 * a, int64_t lda, int rows, int blocks, unsigned char * vec, float down = 1.0f) {
+         if (rows == 4) {
+-            pack_q8_block<4>(a, lda, rows, blocks, vec);
++            pack_q8_block<4>(a, lda, rows, blocks, vec, down);
+         } else {
+-            pack_q8_block<8>(a, lda, rows, blocks, vec);
++            pack_q8_block<8>(a, lda, rows, blocks, vec, down);
+         }
+     }
+ 
+@@ -3811,7 +3831,25 @@ class tinyBLAS_Q0_PPC {
+         }
+     }
+ 
++    // KERNEL_Q0 into a buffer, 16 rows at a time, and from there times up into the m <= rows rows of C
++    void kernel_buffered(int64_t ii, int64_t jj, int64_t m, int64_t rows, int64_t cols, int64_t k_cur, int64_t kk,
++                         vec_t * A_pack, vec_t * B_pack, float up) {
++        float buf[16 * 128];
++        GGML_ASSERT(cols <= 128);
++        tinyBLAS_Q0_PPC tb(k, nullptr, 0, nullptr, 0, buf, 16, 0, 1);
++        for (int64_t i0 = 0; i0 < rows; i0 += 16) {
++            tb.KERNEL_Q0(0, 0, 16, cols, k_cur, 0, A_pack + i0 * k_cur * 4, B_pack);
++            for (int64_t j = 0; j < cols; j++) {
++                float * c = C + (jj + j) * ldc + ii + i0;
++                for (int64_t i = 0; i < MIN(16, m - i0); i++) {
++                    c[i] = (kk == 0 ? 0.0f : c[i]) + buf[j * 16 + i] * up;
++                }
++            }
++        }
++    }
++
+     void matmul_tiled(int64_t m, int64_t n) {
++        float down = 1.0f; // of the panel in B_pack
+         ppc_matmul_tiled(GGML_PAD(m, 16), n, k, 16, 4 * sizeof(vec_t), ith, nth,
+             [&](int64_t ii, int64_t rows, int64_t kk, int64_t k_cur, vec_t * dst) {
+                 const int64_t full = MIN(rows, (m - ii) & ~(int64_t) 15);
+@@ -3826,20 +3864,23 @@ class tinyBLAS_Q0_PPC {
+                 }
+             },
+             [&](int64_t jj, int64_t cols, int64_t kk, int64_t k_cur, vec_t * dst) {
+-                packNormal_q8_fp16(B + jj * ldb + kk, ldb, cols, k_cur, (uint8_t *)dst);
++                const block_q8_0 * b[64];
++                GGML_ASSERT(cols <= 64);
++                for (int64_t j = 0; j < cols; j++) {
++                    b[j] = B + (jj + j) * ldb + kk;
++                }
++                down = fp16_down(b, cols, k_cur);
++                packNormal_q8_fp16(b[0], ldb, cols, k_cur, (uint8_t *)dst, down);
+             },
+             [&](int64_t ii, int64_t jj, int64_t rows, int64_t cols, int64_t k_cur, int64_t kk, vec_t * A_pack, vec_t * B_pack) {
+                 const int64_t full = MIN(rows, (m - ii) & ~(int64_t) 15);
++                if (down != 1.0f) {
++                    kernel_buffered(ii, jj, m - ii, rows, cols, k_cur, kk, A_pack, B_pack, 1.0f / down);
++                    return;
++                }
+                 KERNEL_Q0(ii, jj, full, cols, k_cur, kk, A_pack, B_pack);
+                 if (full < rows) {
+-                    float last[16 * 64];
+-                    tinyBLAS_Q0_PPC(k, nullptr, 0, nullptr, 0, last, 16, 0, 1).KERNEL_Q0(0, 0, 16, cols, k_cur, 0, A_pack + full * k_cur * 4, B_pack);
+-                    for (int64_t j = 0; j < cols; j++) {
+-                        float * c = C + (jj + j) * ldc + ii + full;
+-                        for (int64_t i = 0; i < m - ii - full; i++) {
+-                            c[i] = (kk == 0 ? 0.0f : c[i]) + last[j * 16 + i];
+-                        }
+-                    }
++                    kernel_buffered(ii + full, jj, m - ii - full, rows - full, cols, k_cur, kk, A_pack + full * k_cur * 4, B_pack, 1.0f);
+                 }
+             });
+     }

@@ -8,7 +8,7 @@ MIT License, Copyright (c) 2023-2026 The ggml authors. The full text is in [LICE
 
 ## ggml/src/ggml-cpu/llamafile/sgemm.cpp
 
-Patches 0001, 0009, 0010, 0013, 0015 and 0023 change this file. Its notice:
+Patches 0001, 0009, 0010, 0013, 0015, 0023 and 0024 change this file. Its notice:
 
 ```
 Copyright 2024 Mozilla Foundation

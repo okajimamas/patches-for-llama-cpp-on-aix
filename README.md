@@ -105,6 +105,7 @@ Apply them in order. Each one builds on those before it.
 | 0021 | Fewer page faults on AIX: touch the compute buffer early, read lazily mapped rows with `pread` |
 | 0022 | `GATED_DELTA_NET` in blocks of 16 tokens with MMA, vector sigmoid |
 | 0023 | Less packing and an even split of the MMA matrix multiplies |
+| 0024 | Q8_0 and Q4_0: fixes NaN results for activations above about 65,500. Part of this came from 0009 and 0010 |
 
 ## What was tested
 
@@ -113,7 +114,7 @@ On AIX 7.3 TL4, two POWER11 machines, Clang 22.1.8:
 - the build
 - chat with Qwen4 35B-A3B
 - `llama-server`: chat and a tool call
-- `test-backend-ops` for the operations changed by the last patches. That program can miss errors, so [tests/](tests/) has more checks.
+- `test-backend-ops`, all operations, with patch 0024. One `POOL_2D` test out of 29,759 fails. The cause seems to be in the test itself, which was not confirmed. That program can miss errors, so [tests/](tests/) has more checks.
 
 The build has no web UI and no OpenSSL. Some patches also change code that other CPUs use.
 
