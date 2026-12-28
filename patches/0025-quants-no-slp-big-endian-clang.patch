@@ -1,0 +1,17 @@
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index 522a5ab..0627448 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -202,6 +202,12 @@ add_library(ggml-base
+             ggml-quants.h
+             gguf.cpp)
+ 
++# clang 22 takes the wrong byte when it converts a vector element from i8 to float on big-endian POWER9 and later. The SLP
++# vectorizer makes that code in dequantize_row_q4_K and dequantize_row_q5_K: wrong results for models with such a token table.
++if (CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_BYTE_ORDER STREQUAL "BIG_ENDIAN")
++    set_property(SOURCE ggml-quants.c APPEND PROPERTY COMPILE_OPTIONS -fno-slp-vectorize)
++endif()
++
+ set_target_properties(ggml-base PROPERTIES
+     VERSION ${GGML_VERSION}
+     SOVERSION ${GGML_VERSION_MAJOR}

@@ -106,6 +106,7 @@ Apply them in order. Each one builds on those before it.
 | 0022 | `GATED_DELTA_NET` in blocks of 16 tokens with MMA, vector sigmoid |
 | 0023 | Less packing and an even split of the MMA matrix multiplies |
 | 0024 | Q8_0 and Q4_0: fixes NaN results for activations above about 65,500. Part of this came from 0009 and 0010 |
+| 0025 | Works around a clang 22 error on big-endian POWER9 and later that breaks models whose token table is Q4_K or Q5_K |
 
 ## What was tested
 

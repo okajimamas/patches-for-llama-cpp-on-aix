@@ -5,6 +5,7 @@ Small stand-alone checks that were written while making the patches. They are ro
 | File | What it checks |
 |---|---|
 | `vec-dot-vs-generic.cpp` | dot products of the quantized types, vector code against the generic C code |
+| `quant-roundtrip.cpp` | converts values to every quantized type and back, against the errors on x86-64 (finds the compiler error of patch 0025) |
 | `mma-mulmat.cpp` | `MUL_MAT` with Q8_0, Q4_0, BF16 and F16 weights against a scalar reference (with arguments `type k m n threads seconds` it is a timing loop) |
 | `tiled-mulmat-small.cpp` | small and uneven sizes in the tiled kernels. The argument is the number of a `ggml_type`, for example 12 for Q4_K |
 | `q8-mulmat-id.cpp` | `MUL_MAT_ID` with Q8_0 experts |
